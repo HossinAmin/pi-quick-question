@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: pi-quick-question-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create GitHub and npm release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install development dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck extension
+        run: bun run typecheck
+
+      - name: Run tests
+        run: bun run test
+
+      - name: Read package version
+        id: package
+        run: |
+          NAME="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.name)')"
+          VERSION="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version)')"
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "package.json version '$VERSION' is not valid semver" >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether tag exists
+        id: tag
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create release tag
+        if: steps.tag.outputs.exists == 'false'
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+
+      - name: Check whether release exists
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub release
+        if: steps.release.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${TAG}" \
+            --generate-notes \
+            --latest
+
+      - name: Set up Node for npm trusted publishing
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Install an npm version with trusted publishing support
+        run: npm install --global npm@11
+
+      - name: Check whether npm version exists
+        id: npm
+        env:
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          if npm view "${PACKAGE_NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish package to npm
+        if: steps.npm.outputs.exists == 'false'
+        run: npm publish
+
+      - name: Report result
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
+          TAG_EXISTS: ${{ steps.tag.outputs.exists }}
+          RELEASE_EXISTS: ${{ steps.release.outputs.exists }}
+          NPM_EXISTS: ${{ steps.npm.outputs.exists }}
+        run: |
+          if [[ "${TAG_EXISTS}" == "true" && "${RELEASE_EXISTS}" == "true" && "${NPM_EXISTS}" == "true" ]]; then
+            echo "Release ${TAG} already exists on GitHub and npm; nothing to do."
+          else
+            echo "Release ${TAG} is available on GitHub and npm."
+          fi
